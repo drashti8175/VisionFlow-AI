@@ -1,0 +1,79 @@
+version: "3.9"
+
+services:
+  backend:
+    build: ../backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../backend/.env
+    depends_on:
+      - db
+      - redis
+      - chromadb
+    volumes:
+      - ../backend:/app
+      - uploads:/app/uploads
+    restart: unless-stopped
+
+  celery_worker:
+    build: ../backend
+    command: celery -A app.notifications.celery_app worker --loglevel=info
+    env_file:
+      - ../backend/.env
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - ../backend:/app
+
+  celery_beat:
+    build: ../backend
+    command: celery -A app.notifications.celery_app beat --loglevel=info
+    env_file:
+      - ../backend/.env
+    depends_on:
+      - redis
+    volumes:
+      - ../backend:/app
+
+  frontend:
+    build: ../frontend
+    ports:
+      - "3000:3000"
+    env_file:
+      - ../frontend/.env.local
+    depends_on:
+      - backend
+
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: meetgenius
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../database/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    restart: unless-stopped
+
+  chromadb:
+    image: chromadb/chroma:latest
+    ports:
+      - "8001:8000"
+    volumes:
+      - chromadata:/chroma/chroma
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  chromadata:
+  uploads:

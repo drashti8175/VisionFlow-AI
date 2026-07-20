@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MeetGenius AI - Control Panel</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 40px 20px;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 20px;
+            padding: 40px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+        }
+        h1 {
+            color: #4f46e5;
+            font-size: 36px;
+            margin-bottom: 10px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .subtitle {
+            color: #6b7280;
+            margin-bottom: 40px;
+            font-size: 16px;
+        }
+        .step {
+            background: #f9fafb;
+            border: 2px solid #e5e7eb;
+            border-radius: 12px;
+            padding: 24px;
+            margin-bottom: 20px;
+        }
+        .step-number {
+            display: inline-block;
+            background: #4f46e5;
+            color: white;
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            text-align: center;
+            line-height: 32px;
+            font-weight: bold;
+            margin-right: 10px;
+        }
+        .step-title {
+            font-size: 20px;
+            font-weight: 600;
+            margin-bottom: 12px;
+            color: #111827;
+        }
+        .step-desc {
+            color: #6b7280;
+            line-height: 1.6;
+            margin-bottom: 16px;
+        }
+        .button {
+            display: inline-block;
+            background: #4f46e5;
+            color: white;
+            padding: 12px 24px;
+            border-radius: 8px;
+            text-decoration: none;
+            font-weight: 600;
+            transition: background 0.2s;
+        }
+        .button:hover {
+            background: #4338ca;
+        }
+        .warning {
+            background: #fef3c7;
+            border-left: 4px solid #f59e0b;
+            padding: 16px;
+            border-radius: 8px;
+            margin-top: 30px;
+        }
+        .warning-title {
+            font-weight: 600;
+            color: #92400e;
+            margin-bottom: 8px;
+        }
+        .success {
+            background: #d1fae5;
+            border-left: 4px solid #10b981;
+            padding: 16px;
+            border-radius: 8px;
+            margin-top: 30px;
+        }
+        .link {
+            color: #4f46e5;
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .link:hover {
+            text-decoration: underline;
+        }
+        code {
+            background: #f3f4f6;
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: monospace;
+            color: #ef4444;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🚀 MeetGenius AI</h1>
+        <p class="subtitle">AI-Powered Meeting Assistant - Control Panel</p>
+
+        <div class="step">
+            <div class="step-title">
+                <span class="step-number">1</span>
+                Install Dependencies (First Time Only)
+            </div>
+            <p class="step-desc">
+                This will install Python packages and Node.js modules. Takes about 5-10 minutes.
+            </p>
+            <p class="step-desc">
+                <strong>Before running:</strong> Make sure you have installed Python 3.11+ and Node.js 20+
+            </p>
+            <p style="margin-top: 12px;">
+                <a href="file:///SETUP.bat" class="link">📥 Click here to run SETUP.bat</a>
+            </p>
+            <p style="margin-top: 8px; font-size: 14px; color: #6b7280;">
+                Or double-click <code>SETUP.bat</code> in the project folder
+            </p>
+        </div>
+
+        <div class="step">
+            <div class="step-title">
+                <span class="step-number">2</span>
+                Configure Your API Keys
+            </div>
+            <p class="step-desc">
+                Open <code>backend\.env</code> in Notepad and add your OpenAI API key.
+            </p>
+            <p class="step-desc">
+                Find this line: <code>OPENAI_API_KEY=sk-your-openai-api-key</code><br>
+                Replace with your actual key from <a href="https://platform.openai.com/api-keys" target="_blank" class="link">OpenAI Dashboard</a>
+            </p>
+        </div>
+
+        <div class="step">
+            <div class="step-title">
+                <span class="step-number">3</span>
+                Start Backend Server
+            </div>
+            <p class="step-desc">
+                This starts the FastAPI server. Keep this window open!
+            </p>
+            <p style="margin-top: 12px;">
+                <a href="file:///START_BACKEND.bat" class="link">▶️ Click here to run START_BACKEND.bat</a>
+            </p>
+            <p style="margin-top: 8px; font-size: 14px; color: #6b7280;">
+                Wait until you see: "Application startup complete"
+            </p>
+        </div>
+
+        <div class="step">
+            <div class="step-title">
+                <span class="step-number">4</span>
+                Start Frontend App
+            </div>
+            <p class="step-desc">
+                This starts the Next.js frontend. Keep this window open too!
+            </p>
+            <p style="margin-top: 12px;">
+                <a href="file:///START_FRONTEND.bat" class="link">▶️ Click here to run START_FRONTEND.bat</a>
+            </p>
+            <p style="margin-top: 8px; font-size: 14px; color: #6b7280;">
+                Wait until you see: "ready - started server on 0.0.0.0:3000"
+            </p>
+        </div>
+
+        <div class="success">
+            <div class="warning-title">🎉 Ready to Use!</div>
+            Once both servers are running, open your browser and visit:<br>
+            <a href="http://localhost:3000" target="_blank" class="link" style="font-size: 18px; margin-top: 8px; display: inline-block;">
+                http://localhost:3000
+            </a>
+        </div>
+
+        <div class="warning">
+            <div class="warning-title">⚠️ Important Notes</div>
+            <ul style="margin-left: 20px; color: #92400e; line-height: 1.8;">
+                <li>Keep BOTH windows open (backend + frontend)</li>
+                <li>Backend must start first, then frontend</li>
+                <li>Your OpenAI API key must be valid</li>
+                <li>For Docker setup, run <code>START_DOCKER.bat</code> instead</li>
+            </ul>
+        </div>
+
+        <div style="margin-top: 30px; padding-top: 20px; border-top: 2px solid #e5e7eb;">
+            <h3 style="margin-bottom: 12px; color: #111827;">📚 Additional Resources</h3>
+            <p style="line-height: 1.8; color: #6b7280;">
+                • <a href="file:///START_HERE.md" class="link">START_HERE.md</a> - Super simple guide<br>
+                • <a href="file:///WINDOWS_SETUP.md" class="link">WINDOWS_SETUP.md</a> - Detailed Windows instructions<br>
+                • <a href="file:///README.md" class="link">README.md</a> - Full documentation<br>
+                • <a href="http://localhost:8000/docs" target="_blank" class="link">API Documentation</a> - When backend is running
+            </p>
+        </div>
+    </div>
+</body>
+</html>

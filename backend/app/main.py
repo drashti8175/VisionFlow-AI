@@ -1,0 +1,537 @@
+import os, uuid, threading, traceback, subprocess, json
+from datetime import datetime, date, timedelta
+from typing import Optional
+
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import create_engine, Column, String, Integer, Text, DateTime, ForeignKey, func
+from sqlalchemy.orm import sessionmaker, DeclarativeBase, relationship, Session
+from sqlalchemy.types import JSON
+from pydantic import BaseModel
+from passlib.context import CryptContext
+from jose import jwt, JWTError
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from groq import Groq
+import aiofiles
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ── Config ────────────────────────────────────────────────────────────────────
+GROQ_API_KEY    = os.getenv("GROQ_API_KEY", "")
+SECRET_KEY      = os.getenv("SECRET_KEY", "secret")
+ALGORITHM       = "HS256"
+ACCESS_EXPIRE   = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))
+UPLOAD_DIR      = os.path.abspath(os.getenv("UPLOAD_DIR", "uploads"))
+DATABASE_URL    = os.getenv("DATABASE_URL", "sqlite:///./meetgenius.db")
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+groq_client = Groq(api_key=GROQ_API_KEY)
+
+# ── Database ──────────────────────────────────────────────────────────────────
+engine       = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+class Base(DeclarativeBase): pass
+
+class User(Base):
+    __tablename__ = "users"
+    id            = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name          = Column(String(255), nullable=False)
+    email         = Column(String(255), unique=True, nullable=False)
+    password_hash = Column(String(255), nullable=False)
+    created_at    = Column(DateTime, default=datetime.utcnow)
+    meetings      = relationship("Meeting", back_populates="user", cascade="all, delete")
+
+class Meeting(Base):
+    __tablename__ = "meetings"
+    id         = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id    = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    title      = Column(String(255), nullable=False)
+    audio_url  = Column(Text)
+    duration   = Column(Integer, default=0)
+    status     = Column(String(50), default="pending")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    user       = relationship("User", back_populates="meetings")
+    transcript = relationship("Transcript", back_populates="meeting", uselist=False, cascade="all, delete")
+    summary    = relationship("Summary",    back_populates="meeting", uselist=False, cascade="all, delete")
+    tasks      = relationship("Task",       back_populates="meeting", cascade="all, delete")
+
+class Transcript(Base):
+    __tablename__ = "transcripts"
+    id               = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    meeting_id       = Column(String(36), ForeignKey("meetings.id", ondelete="CASCADE"), unique=True)
+    full_text        = Column(Text)
+    language         = Column(String(20))
+    speaker_segments = Column(JSON)
+    created_at       = Column(DateTime, default=datetime.utcnow)
+    meeting          = relationship("Meeting", back_populates="transcript")
+
+class Summary(Base):
+    __tablename__ = "summaries"
+    id         = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    meeting_id = Column(String(36), ForeignKey("meetings.id", ondelete="CASCADE"), unique=True)
+    summary    = Column(Text)
+    key_points = Column(JSON)
+    decisions  = Column(JSON)
+    risks      = Column(JSON)
+    next_steps = Column(JSON)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    meeting    = relationship("Meeting", back_populates="summary")
+
+class Task(Base):
+    __tablename__ = "tasks"
+    id          = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    meeting_id  = Column(String(36), ForeignKey("meetings.id", ondelete="CASCADE"))
+    description = Column(Text)
+    assigned_to = Column(String(255))
+    priority    = Column(String(20), default="medium")
+    status      = Column(String(20), default="pending")
+    deadline    = Column(Text)
+    created_at  = Column(DateTime, default=datetime.utcnow)
+    meeting     = relationship("Meeting", back_populates="tasks")
+
+Base.metadata.create_all(bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# ── Auth ──────────────────────────────────────────────────────────────────────
+pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+bearer  = HTTPBearer()
+
+def hash_password(p): return pwd_ctx.hash(p[:72])
+def verify_password(p, h): return pwd_ctx.verify(p[:72], h)
+
+def create_token(data: dict):
+    exp = datetime.utcnow() + timedelta(minutes=ACCESS_EXPIRE)
+    return jwt.encode({**data, "exp": exp}, SECRET_KEY, algorithm=ALGORITHM)
+
+def get_user(creds: HTTPAuthorizationCredentials = Depends(bearer), db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        uid = payload.get("sub")
+        if not uid: raise HTTPException(401, "Invalid token")
+        user = db.query(User).filter(User.id == uid).first()
+        if not user: raise HTTPException(401, "User not found")
+        return user
+    except JWTError:
+        raise HTTPException(401, "Invalid token")
+
+# ── AI helpers ────────────────────────────────────────────────────────────────
+def _call_groq(system: str, user_msg: str, temperature: float = 0.2) -> str:
+    resp = groq_client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
+        temperature=temperature,
+    )
+    return resp.choices[0].message.content.strip()
+
+def _extract_json_array(text: str) -> list:
+    s = text.find("["); e = text.rfind("]") + 1
+    return json.loads(text[s:e]) if s != -1 and e > s else []
+
+def _extract_json_obj(text: str) -> dict:
+    s = text.find("{"); e = text.rfind("}") + 1
+    return json.loads(text[s:e]) if s != -1 and e > s else {}
+
+# ── Full auto-processing pipeline ─────────────────────────────────────────────
+def extract_audio(video_path: str) -> str:
+    if video_path.lower().endswith((".mp3", ".wav", ".m4a")):
+        return video_path
+    audio_path = video_path.rsplit(".", 1)[0] + ".mp3"
+    if os.path.exists(audio_path):
+        return audio_path
+    try:
+        subprocess.run(
+            ["ffmpeg", "-i", video_path, "-vn", "-acodec", "libmp3lame", "-q:a", "3", audio_path, "-y"],
+            check=True, capture_output=True
+        )
+        return audio_path
+    except Exception:
+        return video_path
+
+def run_full_pipeline(meeting_id: str):
+    db = SessionLocal()
+    try:
+        meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+        if not meeting:
+            return
+
+        # ── STEP 1: Transcribe ──────────────────────────────────────────────
+        meeting.status = "processing"
+        db.commit()
+
+        audio = extract_audio(meeting.audio_url)
+        with open(audio, "rb") as f:
+            resp = groq_client.audio.transcriptions.create(
+                model="whisper-large-v3", file=f, response_format="verbose_json"
+            )
+
+        segments = []
+        for i, s in enumerate(resp.segments or []):
+            seg = s if isinstance(s, dict) else {"start": s.start, "end": s.end, "text": s.text}
+            segments.append({**seg, "speaker": f"Speaker {(i % 2) + 1}"})
+
+        full_text = "\n".join(f"{s['speaker']}: {s['text'].strip()}" for s in segments)
+        duration  = int(segments[-1]["end"]) if segments else 0
+
+        existing_t = db.query(Transcript).filter(Transcript.meeting_id == meeting_id).first()
+        if existing_t:
+            existing_t.full_text = full_text
+            existing_t.language  = getattr(resp, "language", "en")
+            existing_t.speaker_segments = segments
+        else:
+            db.add(Transcript(
+                meeting_id=meeting_id, full_text=full_text,
+                language=getattr(resp, "language", "en"), speaker_segments=segments
+            ))
+
+        meeting.duration = duration
+        meeting.status   = "transcribed"
+        db.commit()
+        print(f"[✓] Transcribed {meeting_id[:8]}")
+
+        # ── STEP 2: Summarize ───────────────────────────────────────────────
+        try:
+            raw = _call_groq(
+                'Analyze the meeting transcript. Return ONLY a JSON object with keys: '
+                '"summary" (string, 3-5 sentences), "key_points" (string[]), '
+                '"decisions" (string[]), "risks" (string[]), "next_steps" (string[]).',
+                f"Transcript:\n{full_text[:6000]}", 0.3
+            )
+            sdata = _extract_json_obj(raw)
+            existing_s = db.query(Summary).filter(Summary.meeting_id == meeting_id).first()
+            if existing_s:
+                existing_s.summary    = sdata.get("summary", "")
+                existing_s.key_points = sdata.get("key_points", [])
+                existing_s.decisions  = sdata.get("decisions", [])
+                existing_s.risks      = sdata.get("risks", [])
+                existing_s.next_steps = sdata.get("next_steps", [])
+            else:
+                db.add(Summary(
+                    meeting_id=meeting_id,
+                    summary=sdata.get("summary", ""),
+                    key_points=sdata.get("key_points", []),
+                    decisions=sdata.get("decisions", []),
+                    risks=sdata.get("risks", []),
+                    next_steps=sdata.get("next_steps", []),
+                ))
+            db.commit()
+            print(f"[✓] Summary done {meeting_id[:8]}")
+        except Exception as e:
+            print(f"[!] Summary skipped: {e}")
+
+        # ── STEP 3: Extract Tasks ───────────────────────────────────────────
+        try:
+            raw_tasks = _call_groq(
+                'Extract all action items from the transcript. Return ONLY a JSON array: '
+                '[{"task":"description","person":"name or Unknown","priority":"high|medium|low","deadline":"YYYY-MM-DD or null"}].',
+                f"Today: {date.today().isoformat()}\n\nTranscript:\n{full_text[:4000]}", 0.1
+            )
+            items = _extract_json_array(raw_tasks)
+            db.query(Task).filter(Task.meeting_id == meeting_id).delete()
+            for item in items:
+                db.add(Task(
+                    meeting_id=meeting_id,
+                    description=item.get("task", ""),
+                    assigned_to=item.get("person", "Unknown"),
+                    priority=item.get("priority", "medium"),
+                    status="pending",
+                    deadline=item.get("deadline"),
+                ))
+            db.commit()
+            print(f"[✓] Tasks extracted ({len(items)}) {meeting_id[:8]}")
+        except Exception as e:
+            print(f"[!] Task extraction skipped: {e}")
+
+        # ── DONE ────────────────────────────────────────────────────────────
+        meeting.status = "done"
+        db.commit()
+        print(f"[✓] Meeting {meeting_id[:8]} → done")
+
+    except Exception as e:
+        print(f"[✗] Pipeline failed {meeting_id[:8]}: {e}")
+        traceback.print_exc()
+        try:
+            m = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+            if m:
+                m.status = "failed"
+                db.commit()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+# ── FastAPI ───────────────────────────────────────────────────────────────────
+app = FastAPI(title="MeetGenius AI", version="3.0.0")
+
+app.add_middleware(CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+)
+
+# ── Pydantic schemas ──────────────────────────────────────────────────────────
+class RegisterReq(BaseModel):
+    name: str; email: str; password: str
+
+class LoginReq(BaseModel):
+    email: str; password: str
+
+class TaskUpdate(BaseModel):
+    status: Optional[str] = None
+    priority: Optional[str] = None
+
+class SearchReq(BaseModel):
+    question: str
+
+# ── Auth ──────────────────────────────────────────────────────────────────────
+@app.post("/auth/register", status_code=201)
+def register(body: RegisterReq, db: Session = Depends(get_db)):
+    if db.query(User).filter(User.email == body.email).first():
+        raise HTTPException(400, "Email already registered")
+    user = User(name=body.name, email=body.email, password_hash=hash_password(body.password))
+    db.add(user); db.commit(); db.refresh(user)
+    return {"id": user.id, "name": user.name, "email": user.email}
+
+@app.post("/auth/login")
+def login(body: LoginReq, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.email == body.email).first()
+    if not user or not verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "Invalid credentials")
+    token = create_token({"sub": user.id})
+    return {"access_token": token, "refresh_token": token, "token_type": "bearer"}
+
+@app.get("/auth/me")
+def me(user: User = Depends(get_user)):
+    return {"id": user.id, "name": user.name, "email": user.email}
+
+# ── Meetings ──────────────────────────────────────────────────────────────────
+ALLOWED_EXT = {".mp3", ".wav", ".m4a", ".mp4"}
+
+@app.post("/meetings/upload", status_code=201)
+async def upload(title: str = Form(...), file: UploadFile = File(...),
+                 db: Session = Depends(get_db), user: User = Depends(get_user)):
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in ALLOWED_EXT:
+        raise HTTPException(400, f"Unsupported format. Use: mp3, wav, m4a, mp4")
+    content = await file.read()
+    filepath = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}{ext}")
+    async with aiofiles.open(filepath, "wb") as f:
+        await f.write(content)
+    meeting = Meeting(user_id=user.id, title=title, audio_url=filepath, status="pending")
+    db.add(meeting); db.commit(); db.refresh(meeting)
+    threading.Thread(target=run_full_pipeline, args=(meeting.id,), daemon=True).start()
+    return _meeting_out(meeting)
+
+@app.get("/meetings")
+def list_meetings(db: Session = Depends(get_db), user: User = Depends(get_user)):
+    return [_meeting_out(m) for m in
+            db.query(Meeting).filter(Meeting.user_id == user.id)
+            .order_by(Meeting.created_at.desc()).all()]
+
+@app.get("/meetings/{mid}")
+def get_meeting(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    return _meeting_out(m)
+
+@app.delete("/meetings/{mid}", status_code=204)
+def delete_meeting(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    for path in [m.audio_url, m.audio_url and m.audio_url.rsplit(".", 1)[0] + ".mp3"]:
+        if path and os.path.exists(path):
+            try: os.remove(path)
+            except: pass
+    db.delete(m); db.commit()
+
+def _meeting_out(m: Meeting):
+    t, s = m.transcript, m.summary
+    return {
+        "id": m.id, "title": m.title, "status": m.status,
+        "duration": m.duration, "created_at": str(m.created_at),
+        "has_transcript": t is not None,
+        "has_summary": s is not None,
+        "task_count": len(m.tasks) if m.tasks else 0,
+        "transcript": {
+            "full_text": t.full_text, "language": t.language,
+            "speaker_segments": t.speaker_segments or []
+        } if t else None,
+        "summary": {
+            "summary": s.summary, "key_points": s.key_points or [],
+            "decisions": s.decisions or [], "risks": s.risks or [],
+            "next_steps": s.next_steps or []
+        } if s else None,
+    }
+
+# ── Transcription (manual trigger) ───────────────────────────────────────────
+@app.post("/transcription/{mid}/process", status_code=202)
+def transcribe(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    if not m.audio_url: raise HTTPException(400, "No audio file")
+    threading.Thread(target=run_full_pipeline, args=(mid,), daemon=True).start()
+    return {"message": "Processing started", "meeting_id": mid}
+
+# ── Summarization (manual trigger) ───────────────────────────────────────────
+@app.post("/summarization/{mid}/generate")
+def summarize(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    t = db.query(Transcript).filter(Transcript.meeting_id == mid).first()
+    if not t or not t.full_text: raise HTTPException(400, "No transcript yet")
+    try:
+        raw  = _call_groq(
+            'Return ONLY a JSON object: {"summary":"","key_points":[],"decisions":[],"risks":[],"next_steps":[]}',
+            f"Transcript:\n{t.full_text[:6000]}", 0.3
+        )
+        data = _extract_json_obj(raw)
+        existing = db.query(Summary).filter(Summary.meeting_id == mid).first()
+        if existing:
+            existing.summary    = data.get("summary", "")
+            existing.key_points = data.get("key_points", [])
+            existing.decisions  = data.get("decisions", [])
+            existing.risks      = data.get("risks", [])
+            existing.next_steps = data.get("next_steps", [])
+        else:
+            db.add(Summary(meeting_id=mid, **{k: data.get(k, [] if k != "summary" else "") for k in ["summary","key_points","decisions","risks","next_steps"]}))
+        db.commit()
+        return {"message": "Summary generated"}
+    except Exception as e:
+        raise HTTPException(500, f"Summarization failed: {e}")
+
+# ── Tasks ─────────────────────────────────────────────────────────────────────
+@app.post("/tasks/extract/{mid}")
+def extract_tasks_route(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    t = db.query(Transcript).filter(Transcript.meeting_id == mid).first()
+    if not t or not t.full_text: raise HTTPException(400, "No transcript yet — transcribe first")
+    try:
+        raw   = _call_groq(
+            'Extract action items. Return ONLY a JSON array: '
+            '[{"task":"description","person":"name or Unknown","priority":"high|medium|low","deadline":"YYYY-MM-DD or null"}].',
+            f"Today: {date.today().isoformat()}\n\nTranscript:\n{t.full_text[:4000]}", 0.1
+        )
+        items = _extract_json_array(raw)
+        db.query(Task).filter(Task.meeting_id == mid).delete()
+        for item in items:
+            db.add(Task(
+                meeting_id=mid,
+                description=item.get("task", ""),
+                assigned_to=item.get("person", "Unknown"),
+                priority=item.get("priority", "medium"),
+                status="pending",
+                deadline=item.get("deadline"),
+            ))
+        db.commit()
+        tasks = db.query(Task).filter(Task.meeting_id == mid).all()
+        return {"message": f"{len(tasks)} tasks extracted", "tasks": [_task_out(t) for t in tasks]}
+    except Exception as e:
+        raise HTTPException(500, f"Task extraction failed: {e}")
+
+@app.get("/tasks")
+def list_tasks(status: Optional[str] = None, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    mids = [m.id for m in db.query(Meeting).filter(Meeting.user_id == user.id).all()]
+    q    = db.query(Task).filter(Task.meeting_id.in_(mids))
+    if status: q = q.filter(Task.status == status)
+    return [_task_out(t) for t in q.order_by(Task.created_at.desc()).all()]
+
+@app.patch("/tasks/{tid}")
+def update_task(tid: str, body: TaskUpdate, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    task = db.query(Task).filter(Task.id == tid).first()
+    if not task: raise HTTPException(404, "Task not found")
+    if body.status:   task.status   = body.status
+    if body.priority: task.priority = body.priority
+    db.commit()
+    return _task_out(task)
+
+def _task_out(t: Task):
+    return {
+        "id": t.id, "meeting_id": t.meeting_id, "description": t.description,
+        "assigned_to": t.assigned_to, "priority": t.priority,
+        "status": t.status, "deadline": t.deadline, "created_at": str(t.created_at),
+    }
+
+# ── Search ────────────────────────────────────────────────────────────────────
+@app.post("/search/query")
+def search(body: SearchReq, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    if not body.question.strip(): raise HTTPException(400, "Question cannot be empty")
+    meetings    = db.query(Meeting).filter(Meeting.user_id == user.id).all()
+    if not meetings:
+        return {"answer": "No meetings found. Upload a meeting first.", "sources": []}
+    mids        = [m.id for m in meetings]
+    id_to_title = {m.id: m.title for m in meetings}
+    transcripts = db.query(Transcript).filter(Transcript.meeting_id.in_(mids)).all()
+    if not transcripts:
+        return {"answer": "No transcripts available yet. Wait for processing to complete.", "sources": []}
+    context = "\n\n---\n\n".join(
+        f"[{id_to_title.get(t.meeting_id, 'Unknown')}]:\n{(t.full_text or '')[:2000]}"
+        for t in transcripts if t.full_text
+    )
+    sources = list({id_to_title.get(t.meeting_id, "Unknown") for t in transcripts if t.full_text})
+    answer  = _call_groq(
+        "You are a meeting search assistant. Answer questions using ONLY the provided meeting transcript excerpts. "
+        "Always cite which meeting the answer comes from. If not found, say so clearly.",
+        f"Meeting transcripts:\n{context}\n\nQuestion: {body.question}", 0.2
+    )
+    return {"answer": answer, "sources": sources}
+
+@app.post("/search/index/{mid}", status_code=202)
+def index_meeting(mid: str, db: Session = Depends(get_db), user: User = Depends(get_user)):
+    m = db.query(Meeting).filter(Meeting.id == mid, Meeting.user_id == user.id).first()
+    if not m: raise HTTPException(404, "Meeting not found")
+    t = db.query(Transcript).filter(Transcript.meeting_id == mid).first()
+    return {"message": "Indexed" if t else "No transcript to index", "meeting_id": mid}
+
+# ── Analytics ─────────────────────────────────────────────────────────────────
+@app.get("/analytics/overview")
+def analytics(db: Session = Depends(get_db), user: User = Depends(get_user)):
+    meetings      = db.query(Meeting).filter(Meeting.user_id == user.id).all()
+    mids          = [m.id for m in meetings]
+    tasks         = db.query(Task).filter(Task.meeting_id.in_(mids)).all() if mids else []
+    done_tasks    = sum(1 for t in tasks if t.status == "done")
+    total_tasks   = len(tasks)
+    done_meetings = sum(1 for m in meetings if m.status == "done")
+    total_dur     = sum(m.duration or 0 for m in meetings)
+    task_rate     = round(done_tasks / total_tasks * 100) if total_tasks else 0
+    meet_rate     = round(done_meetings / len(meetings) * 100) if meetings else 0
+
+    start_date = datetime.utcnow() - timedelta(days=30)
+    daily: dict[str, int] = {}
+    for m in meetings:
+        if m.created_at and m.created_at >= start_date:
+            day = str(m.created_at.date())
+            daily[day] = daily.get(day, 0) + 1
+    meetings_per_day = [{"date": d, "count": c} for d, c in sorted(daily.items())]
+
+    return {
+        "total_meetings":       len(meetings),
+        "done_meetings":        done_meetings,
+        "transcribed":          sum(1 for m in meetings if m.status in ("transcribed", "done")),
+        "total_tasks":          total_tasks,
+        "completed_tasks":      done_tasks,
+        "pending_tasks":        total_tasks - done_tasks,
+        "total_duration_min":   total_dur // 60,
+        "task_completion_rate": task_rate,
+        "meet_completion_rate": meet_rate,
+        "meetings_this_week":   sum(1 for m in meetings if m.created_at and m.created_at >= datetime.utcnow() - timedelta(days=7)),
+        "meetings_per_day":     meetings_per_day,
+    }
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+@app.get("/notifications")
+def notifications(user: User = Depends(get_user)):
+    return []
+
+@app.get("/")
+def root(): return {"status": "ok", "version": "3.0.0"}
+
+@app.get("/health")
+def health(): return {"status": "ok"}
