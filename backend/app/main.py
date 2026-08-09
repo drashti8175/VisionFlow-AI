@@ -30,7 +30,13 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 groq_client = Groq(api_key=GROQ_API_KEY)
 
 # ── Database ──────────────────────────────────────────────────────────────────
-engine       = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False}
+    )
+else:
+    engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 class Base(DeclarativeBase): pass
