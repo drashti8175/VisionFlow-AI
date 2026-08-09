@@ -8,8 +8,24 @@ import json
 from datetime import datetime, date, timedelta
 from typing import Optional
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form
+import bcrypt
+import aiofiles
+
+from dotenv import load_dotenv
+from groq import Groq
+from jose import jwt, JWTError
+
+from fastapi import (
+    FastAPI,
+    Depends,
+    HTTPException,
+    UploadFile,
+    File,
+    Form,
+)
+
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from sqlalchemy import (
     create_engine,
@@ -19,18 +35,18 @@ from sqlalchemy import (
     Text,
     DateTime,
     ForeignKey,
-    func,
 )
-from sqlalchemy.orm import sessionmaker, DeclarativeBase, relationship, Session
+
+from sqlalchemy.orm import (
+    sessionmaker,
+    DeclarativeBase,
+    relationship,
+    Session,
+)
+
 from sqlalchemy.types import JSON
 
 from pydantic import BaseModel
-from passlib.context import CryptContext
-from jose import jwt, JWTError
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from groq import Groq
-import aiofiles
-from dotenv import load_dotenv
 
 
 # =============================================================================
@@ -41,21 +57,30 @@ load_dotenv()
 
 
 # =============================================================================
-# Config
+# Configuration
 # =============================================================================
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
-SECRET_KEY = os.getenv("SECRET_KEY", "secret")
+SECRET_KEY = os.getenv(
+    "SECRET_KEY",
+    "change-this-secret-key-in-production"
+)
 
 ALGORITHM = "HS256"
 
 ACCESS_EXPIRE = int(
-    os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60)
+    os.getenv(
+        "ACCESS_TOKEN_EXPIRE_MINUTES",
+        "60"
+    )
 )
 
 UPLOAD_DIR = os.path.abspath(
-    os.getenv("UPLOAD_DIR", "uploads")
+    os.getenv(
+        "UPLOAD_DIR",
+        "uploads"
+    )
 )
 
 DATABASE_URL = os.getenv(
@@ -67,56 +92,73 @@ DATABASE_URL = os.getenv(
 # =============================================================================
 # CORS CONFIGURATION
 # =============================================================================
-#
-# Local frontend:
-#   http://localhost:3000
-#   http://127.0.0.1:3000
-#
-# Production frontend:
-#   https://visionflow-ai-1.onrender.com
-#
-# Backend:
-#   https://visionflow-ai-yr81.onrender.com
-#
-# The frontend URL must be allowed here because browsers enforce CORS.
-# =============================================================================
 
-DEFAULT_ALLOWED_ORIGINS = [
+# Local frontend
+LOCAL_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
+]
+
+# Deployed Next.js frontend
+PRODUCTION_ORIGINS = [
     "https://visionflow-ai-1.onrender.com",
 ]
 
+DEFAULT_ALLOWED_ORIGINS = (
+    LOCAL_ORIGINS
+    + PRODUCTION_ORIGINS
+)
 
-env_origins = os.getenv("ALLOWED_ORIGINS", "")
+env_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    ""
+).strip()
 
-if env_origins.strip():
+if env_origins:
     ALLOWED_ORIGINS = [
         origin.strip().rstrip("/")
         for origin in env_origins.split(",")
         if origin.strip()
     ]
 
-    # Always make sure the deployed frontend is allowed.
+    # Always keep the known frontend origins allowed.
     for origin in DEFAULT_ALLOWED_ORIGINS:
         if origin not in ALLOWED_ORIGINS:
             ALLOWED_ORIGINS.append(origin)
+
 else:
-    ALLOWED_ORIGINS = DEFAULT_ALLOWED_ORIGINS
+    ALLOWED_ORIGINS = DEFAULT_ALLOWED_ORIGINS.copy()
 
 
+print("=" * 70)
 print("Allowed CORS origins:")
 for origin in ALLOWED_ORIGINS:
     print(f"  - {origin}")
+print("=" * 70)
 
 
 # =============================================================================
 # Startup
 # =============================================================================
 
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(
+    UPLOAD_DIR,
+    exist_ok=True
+)
 
-groq_client = Groq(api_key=GROQ_API_KEY)
+
+# =============================================================================
+# Groq Client
+# =============================================================================
+
+if not GROQ_API_KEY:
+    print(
+        "[WARNING] GROQ_API_KEY is not configured."
+    )
+
+groq_client = Groq(
+    api_key=GROQ_API_KEY
+)
 
 
 # =============================================================================
@@ -124,14 +166,19 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 # =============================================================================
 
 if DATABASE_URL.startswith("sqlite"):
+
     engine = create_engine(
         DATABASE_URL,
         connect_args={
             "check_same_thread": False
         }
     )
+
 else:
-    engine = create_engine(DATABASE_URL)
+
+    engine = create_engine(
+        DATABASE_URL
+    )
 
 
 SessionLocal = sessionmaker(
@@ -150,6 +197,7 @@ class Base(DeclarativeBase):
 # =============================================================================
 
 class User(Base):
+
     __tablename__ = "users"
 
     id = Column(
@@ -166,7 +214,8 @@ class User(Base):
     email = Column(
         String(255),
         unique=True,
-        nullable=False
+        nullable=False,
+        index=True
     )
 
     password_hash = Column(
@@ -187,6 +236,7 @@ class User(Base):
 
 
 class Meeting(Base):
+
     __tablename__ = "meetings"
 
     id = Column(
@@ -197,8 +247,12 @@ class Meeting(Base):
 
     user_id = Column(
         String(36),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False
+        ForeignKey(
+            "users.id",
+            ondelete="CASCADE"
+        ),
+        nullable=False,
+        index=True
     )
 
     title = Column(
@@ -206,7 +260,9 @@ class Meeting(Base):
         nullable=False
     )
 
-    audio_url = Column(Text)
+    audio_url = Column(
+        Text
+    )
 
     duration = Column(
         Integer,
@@ -250,6 +306,7 @@ class Meeting(Base):
 
 
 class Transcript(Base):
+
     __tablename__ = "transcripts"
 
     id = Column(
@@ -260,17 +317,25 @@ class Transcript(Base):
 
     meeting_id = Column(
         String(36),
-        ForeignKey("meetings.id", ondelete="CASCADE"),
-        unique=True
+        ForeignKey(
+            "meetings.id",
+            ondelete="CASCADE"
+        ),
+        unique=True,
+        index=True
     )
 
-    full_text = Column(Text)
+    full_text = Column(
+        Text
+    )
 
     language = Column(
         String(20)
     )
 
-    speaker_segments = Column(JSON)
+    speaker_segments = Column(
+        JSON
+    )
 
     created_at = Column(
         DateTime,
@@ -284,6 +349,7 @@ class Transcript(Base):
 
 
 class Summary(Base):
+
     __tablename__ = "summaries"
 
     id = Column(
@@ -294,19 +360,33 @@ class Summary(Base):
 
     meeting_id = Column(
         String(36),
-        ForeignKey("meetings.id", ondelete="CASCADE"),
-        unique=True
+        ForeignKey(
+            "meetings.id",
+            ondelete="CASCADE"
+        ),
+        unique=True,
+        index=True
     )
 
-    summary = Column(Text)
+    summary = Column(
+        Text
+    )
 
-    key_points = Column(JSON)
+    key_points = Column(
+        JSON
+    )
 
-    decisions = Column(JSON)
+    decisions = Column(
+        JSON
+    )
 
-    risks = Column(JSON)
+    risks = Column(
+        JSON
+    )
 
-    next_steps = Column(JSON)
+    next_steps = Column(
+        JSON
+    )
 
     created_at = Column(
         DateTime,
@@ -320,6 +400,7 @@ class Summary(Base):
 
 
 class Task(Base):
+
     __tablename__ = "tasks"
 
     id = Column(
@@ -330,10 +411,16 @@ class Task(Base):
 
     meeting_id = Column(
         String(36),
-        ForeignKey("meetings.id", ondelete="CASCADE")
+        ForeignKey(
+            "meetings.id",
+            ondelete="CASCADE"
+        ),
+        index=True
     )
 
-    description = Column(Text)
+    description = Column(
+        Text
+    )
 
     assigned_to = Column(
         String(255)
@@ -349,7 +436,9 @@ class Task(Base):
         default="pending"
     )
 
-    deadline = Column(Text)
+    deadline = Column(
+        Text
+    )
 
     created_at = Column(
         DateTime,
@@ -362,7 +451,10 @@ class Task(Base):
     )
 
 
-Base.metadata.create_all(bind=engine)
+# Create database tables
+Base.metadata.create_all(
+    bind=engine
+)
 
 
 # =============================================================================
@@ -370,10 +462,12 @@ Base.metadata.create_all(bind=engine)
 # =============================================================================
 
 def get_db():
+
     db = SessionLocal()
 
     try:
         yield db
+
     finally:
         db.close()
 
@@ -382,28 +476,68 @@ def get_db():
 # Authentication
 # =============================================================================
 
-pwd_ctx = CryptContext(
-    schemes=["bcrypt"],
-    deprecated="auto"
-)
-
 bearer = HTTPBearer()
 
 
-def hash_password(password):
-    return pwd_ctx.hash(password[:72])
+def _password_bytes(password: str) -> bytes:
+    """
+    bcrypt supports a maximum of 72 bytes.
+
+    We truncate the UTF-8 encoded password rather than
+    truncating Python characters because bcrypt works on bytes.
+    """
+
+    return password.encode(
+        "utf-8"
+    )[:72]
 
 
-def verify_password(password, hashed_password):
-    return pwd_ctx.verify(
-        password[:72],
-        hashed_password
+def hash_password(password: str) -> str:
+    """
+    Hash password using bcrypt directly.
+
+    This avoids the Passlib/bcrypt compatibility problem
+    that caused the Render 500 error.
+    """
+
+    password_bytes = _password_bytes(
+        password
+    )
+
+    hashed = bcrypt.hashpw(
+        password_bytes,
+        bcrypt.gensalt()
+    )
+
+    return hashed.decode(
+        "utf-8"
     )
 
 
+def verify_password(
+    password: str,
+    hashed_password: str
+) -> bool:
+
+    try:
+
+        return bcrypt.checkpw(
+            _password_bytes(password),
+            hashed_password.encode("utf-8")
+        )
+
+    except Exception:
+
+        return False
+
+
 def create_token(data: dict):
-    exp = datetime.utcnow() + timedelta(
-        minutes=ACCESS_EXPIRE
+
+    exp = (
+        datetime.utcnow()
+        + timedelta(
+            minutes=ACCESS_EXPIRE
+        )
     )
 
     return jwt.encode(
@@ -417,42 +551,53 @@ def create_token(data: dict):
 
 
 def get_user(
-    creds: HTTPAuthorizationCredentials = Depends(bearer),
+    creds: HTTPAuthorizationCredentials = Depends(
+        bearer
+    ),
     db: Session = Depends(get_db)
 ):
+
     try:
+
         payload = jwt.decode(
             creds.credentials,
             SECRET_KEY,
             algorithms=[ALGORITHM]
         )
 
-        uid = payload.get("sub")
+        uid = payload.get(
+            "sub"
+        )
 
         if not uid:
+
             raise HTTPException(
-                401,
-                "Invalid token"
+                status_code=401,
+                detail="Invalid token"
             )
 
         user = (
             db.query(User)
-            .filter(User.id == uid)
+            .filter(
+                User.id == uid
+            )
             .first()
         )
 
         if not user:
+
             raise HTTPException(
-                401,
-                "User not found"
+                status_code=401,
+                detail="User not found"
             )
 
         return user
 
     except JWTError:
+
         raise HTTPException(
-            401,
-            "Invalid token"
+            status_code=401,
+            detail="Invalid token"
         )
 
 
@@ -465,6 +610,12 @@ def _call_groq(
     user_msg: str,
     temperature: float = 0.2
 ) -> str:
+
+    if not GROQ_API_KEY:
+
+        raise RuntimeError(
+            "GROQ_API_KEY is not configured"
+        )
 
     resp = groq_client.chat.completions.create(
         model="llama-3.3-70b-versatile",
@@ -481,51 +632,93 @@ def _call_groq(
         temperature=temperature,
     )
 
-    return resp.choices[0].message.content.strip()
+    return (
+        resp.choices[0]
+        .message.content
+        .strip()
+    )
 
 
-def _extract_json_array(text: str) -> list:
+def _extract_json_array(
+    text: str
+) -> list:
+
+    if not text:
+        return []
+
     s = text.find("[")
     e = text.rfind("]") + 1
 
-    return (
-        json.loads(text[s:e])
-        if s != -1 and e > s
-        else []
-    )
+    if s == -1 or e <= s:
+        return []
+
+    try:
+
+        return json.loads(
+            text[s:e]
+        )
+
+    except json.JSONDecodeError:
+
+        return []
 
 
-def _extract_json_obj(text: str) -> dict:
+def _extract_json_obj(
+    text: str
+) -> dict:
+
+    if not text:
+        return {}
+
     s = text.find("{")
     e = text.rfind("}") + 1
 
-    return (
-        json.loads(text[s:e])
-        if s != -1 and e > s
-        else {}
-    )
+    if s == -1 or e <= s:
+        return {}
+
+    try:
+
+        return json.loads(
+            text[s:e]
+        )
+
+    except json.JSONDecodeError:
+
+        return {}
 
 
 # =============================================================================
-# Full Auto-Processing Pipeline
+# Audio Processing
 # =============================================================================
 
-def extract_audio(video_path: str) -> str:
+def extract_audio(
+    video_path: str
+) -> str:
 
     if video_path.lower().endswith(
-        (".mp3", ".wav", ".m4a")
+        (
+            ".mp3",
+            ".wav",
+            ".m4a"
+        )
     ):
         return video_path
 
     audio_path = (
-        video_path.rsplit(".", 1)[0]
+        video_path.rsplit(
+            ".",
+            1
+        )[0]
         + ".mp3"
     )
 
-    if os.path.exists(audio_path):
+    if os.path.exists(
+        audio_path
+    ):
         return audio_path
 
     try:
+
         subprocess.run(
             [
                 "ffmpeg",
@@ -546,10 +739,19 @@ def extract_audio(video_path: str) -> str:
         return audio_path
 
     except Exception:
+
+        traceback.print_exc()
+
         return video_path
 
 
-def run_full_pipeline(meeting_id: str):
+# =============================================================================
+# Full Auto Processing Pipeline
+# =============================================================================
+
+def run_full_pipeline(
+    meeting_id: str
+):
 
     db = SessionLocal()
 
@@ -557,7 +759,9 @@ def run_full_pipeline(meeting_id: str):
 
         meeting = (
             db.query(Meeting)
-            .filter(Meeting.id == meeting_id)
+            .filter(
+                Meeting.id == meeting_id
+            )
             .first()
         )
 
@@ -565,7 +769,7 @@ def run_full_pipeline(meeting_id: str):
             return
 
         # =====================================================================
-        # STEP 1: Transcribe
+        # STEP 1: Transcription
         # =====================================================================
 
         meeting.status = "processing"
@@ -575,17 +779,33 @@ def run_full_pipeline(meeting_id: str):
             meeting.audio_url
         )
 
-        with open(audio, "rb") as f:
+        if not os.path.exists(audio):
 
-            resp = groq_client.audio.transcriptions.create(
-                model="whisper-large-v3",
-                file=f,
-                response_format="verbose_json"
+            raise FileNotFoundError(
+                f"Audio file not found: {audio}"
+            )
+
+        with open(
+            audio,
+            "rb"
+        ) as f:
+
+            resp = (
+                groq_client
+                .audio
+                .transcriptions
+                .create(
+                    model="whisper-large-v3",
+                    file=f,
+                    response_format="verbose_json"
+                )
             )
 
         segments = []
 
-        for i, s in enumerate(resp.segments or []):
+        for i, s in enumerate(
+            resp.segments or []
+        ):
 
             seg = (
                 s
@@ -605,12 +825,15 @@ def run_full_pipeline(meeting_id: str):
             )
 
         full_text = "\n".join(
-            f"{s['speaker']}: {s['text'].strip()}"
+            f"{s['speaker']}: "
+            f"{s['text'].strip()}"
             for s in segments
         )
 
         duration = (
-            int(segments[-1]["end"])
+            int(
+                segments[-1]["end"]
+            )
             if segments
             else 0
         )
@@ -618,21 +841,22 @@ def run_full_pipeline(meeting_id: str):
         existing_t = (
             db.query(Transcript)
             .filter(
-                Transcript.meeting_id == meeting_id
+                Transcript.meeting_id
+                == meeting_id
             )
             .first()
+        )
+
+        language = getattr(
+            resp,
+            "language",
+            "en"
         )
 
         if existing_t:
 
             existing_t.full_text = full_text
-
-            existing_t.language = getattr(
-                resp,
-                "language",
-                "en"
-            )
-
+            existing_t.language = language
             existing_t.speaker_segments = segments
 
         else:
@@ -641,11 +865,7 @@ def run_full_pipeline(meeting_id: str):
                 Transcript(
                     meeting_id=meeting_id,
                     full_text=full_text,
-                    language=getattr(
-                        resp,
-                        "language",
-                        "en"
-                    ),
+                    language=language,
                     speaker_segments=segments
                 )
             )
@@ -656,30 +876,40 @@ def run_full_pipeline(meeting_id: str):
         db.commit()
 
         print(
-            f"[✓] Transcribed {meeting_id[:8]}"
+            f"[OK] Transcribed "
+            f"{meeting_id[:8]}"
         )
 
         # =====================================================================
-        # STEP 2: Summarize
+        # STEP 2: Summary
         # =====================================================================
 
         try:
 
             raw = _call_groq(
-                'Analyze the meeting transcript. Return ONLY a JSON object with keys: '
-                '"summary" (string, 3-5 sentences), "key_points" (string[]), '
-                '"decisions" (string[]), "risks" (string[]), "next_steps" (string[]).',
+                (
+                    "Analyze the meeting transcript. "
+                    "Return ONLY a JSON object with keys: "
+                    '"summary" (string, 3-5 sentences), '
+                    '"key_points" (string[]), '
+                    '"decisions" (string[]), '
+                    '"risks" (string[]), '
+                    '"next_steps" (string[]).'
+                ),
 
                 f"Transcript:\n{full_text[:6000]}",
                 0.3
             )
 
-            sdata = _extract_json_obj(raw)
+            sdata = _extract_json_obj(
+                raw
+            )
 
             existing_s = (
                 db.query(Summary)
                 .filter(
-                    Summary.meeting_id == meeting_id
+                    Summary.meeting_id
+                    == meeting_id
                 )
                 .first()
             )
@@ -735,20 +965,21 @@ def run_full_pipeline(meeting_id: str):
                         next_steps=sdata.get(
                             "next_steps",
                             []
-                        ),
+                        )
                     )
                 )
 
             db.commit()
 
             print(
-                f"[✓] Summary done {meeting_id[:8]}"
+                f"[OK] Summary done "
+                f"{meeting_id[:8]}"
             )
 
         except Exception as e:
 
             print(
-                f"[!] Summary skipped: {e}"
+                f"[WARNING] Summary skipped: {e}"
             )
 
         # =====================================================================
@@ -758,11 +989,23 @@ def run_full_pipeline(meeting_id: str):
         try:
 
             raw_tasks = _call_groq(
-                'Extract all action items from the transcript. Return ONLY a JSON array: '
-                '[{"task":"description","person":"name or Unknown","priority":"high|medium|low","deadline":"YYYY-MM-DD or null"}].',
+                (
+                    "Extract all action items from "
+                    "the transcript. Return ONLY a "
+                    "JSON array: "
+                    '[{"task":"description",'
+                    '"person":"name or Unknown",'
+                    '"priority":"high|medium|low",'
+                    '"deadline":"YYYY-MM-DD or null"}].'
+                ),
 
-                f"Today: {date.today().isoformat()}\n\n"
-                f"Transcript:\n{full_text[:4000]}",
+                (
+                    f"Today: "
+                    f"{date.today().isoformat()}\n\n"
+                    f"Transcript:\n"
+                    f"{full_text[:4000]}"
+                ),
+
                 0.1
             )
 
@@ -771,10 +1014,17 @@ def run_full_pipeline(meeting_id: str):
             )
 
             db.query(Task).filter(
-                Task.meeting_id == meeting_id
+                Task.meeting_id
+                == meeting_id
             ).delete()
 
             for item in items:
+
+                if not isinstance(
+                    item,
+                    dict
+                ):
+                    continue
 
                 db.add(
                     Task(
@@ -794,21 +1044,23 @@ def run_full_pipeline(meeting_id: str):
                         status="pending",
                         deadline=item.get(
                             "deadline"
-                        ),
+                        )
                     )
                 )
 
             db.commit()
 
             print(
-                f"[✓] Tasks extracted ({len(items)}) "
+                f"[OK] Tasks extracted "
+                f"({len(items)}) "
                 f"{meeting_id[:8]}"
             )
 
         except Exception as e:
 
             print(
-                f"[!] Task extraction skipped: {e}"
+                f"[WARNING] "
+                f"Task extraction skipped: {e}"
             )
 
         # =====================================================================
@@ -820,13 +1072,15 @@ def run_full_pipeline(meeting_id: str):
         db.commit()
 
         print(
-            f"[✓] Meeting {meeting_id[:8]} → done"
+            f"[OK] Meeting "
+            f"{meeting_id[:8]} -> done"
         )
 
     except Exception as e:
 
         print(
-            f"[✗] Pipeline failed {meeting_id[:8]}: {e}"
+            f"[ERROR] Pipeline failed "
+            f"{meeting_id[:8]}: {e}"
         )
 
         traceback.print_exc()
@@ -835,7 +1089,10 @@ def run_full_pipeline(meeting_id: str):
 
             m = (
                 db.query(Meeting)
-                .filter(Meeting.id == meeting_id)
+                .filter(
+                    Meeting.id
+                    == meeting_id
+                )
                 .first()
             )
 
@@ -845,6 +1102,7 @@ def run_full_pipeline(meeting_id: str):
                 db.commit()
 
         except Exception:
+
             pass
 
     finally:
@@ -853,7 +1111,7 @@ def run_full_pipeline(meeting_id: str):
 
 
 # =============================================================================
-# FastAPI
+# FastAPI Application
 # =============================================================================
 
 app = FastAPI(
@@ -868,13 +1126,18 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "https://visionflow-ai-1.onrender.com",
-    ],
+
+    allow_origins=ALLOWED_ORIGINS,
+
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+
+    allow_methods=[
+        "*"
+    ],
+
+    allow_headers=[
+        "*"
+    ],
 )
 
 
@@ -883,27 +1146,31 @@ app.add_middleware(
 # =============================================================================
 
 class RegisterReq(BaseModel):
+
     name: str
     email: str
     password: str
 
 
 class LoginReq(BaseModel):
+
     email: str
     password: str
 
 
 class TaskUpdate(BaseModel):
+
     status: Optional[str] = None
     priority: Optional[str] = None
 
 
 class SearchReq(BaseModel):
+
     question: str
 
 
 # =============================================================================
-# Auth Routes
+# Authentication Routes
 # =============================================================================
 
 @app.post(
@@ -915,58 +1182,140 @@ def register(
     db: Session = Depends(get_db)
 ):
 
-    if (
-        db.query(User)
-        .filter(User.email == body.email)
-        .first()
-    ):
+    email = body.email.strip().lower()
+    name = body.name.strip()
+
+    if not name:
+
         raise HTTPException(
-            400,
-            "Email already registered"
+            status_code=400,
+            detail="Name cannot be empty"
         )
 
-    user = User(
-        name=body.name,
-        email=body.email,
-        password_hash=hash_password(
-            body.password
+    if not email:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Email cannot be empty"
         )
+
+    if not body.password:
+
+        raise HTTPException(
+            status_code=400,
+            detail="Password cannot be empty"
+        )
+
+    if len(
+        body.password.encode("utf-8")
+    ) > 72:
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Password is too long. "
+                "Please use a password of "
+                "72 bytes or fewer."
+            )
+        )
+
+    existing_user = (
+        db.query(User)
+        .filter(
+            User.email == email
+        )
+        .first()
     )
 
-    db.add(user)
-    db.commit()
-    db.refresh(user)
+    if existing_user:
 
-    return {
-        "id": user.id,
-        "name": user.name,
-        "email": user.email
-    }
+        raise HTTPException(
+            status_code=400,
+            detail="Email already registered"
+        )
+
+    try:
+
+        password_hash = hash_password(
+            body.password
+        )
+
+        user = User(
+            name=name,
+            email=email,
+            password_hash=password_hash
+        )
+
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        print(
+            f"[OK] New user registered: "
+            f"{email}"
+        )
+
+        return {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email
+        }
+
+    except Exception as e:
+
+        db.rollback()
+
+        print(
+            f"[ERROR] Registration failed: {e}"
+        )
+
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Registration failed"
+        )
 
 
-@app.post("/auth/login")
+@app.post(
+    "/auth/login"
+)
 def login(
     body: LoginReq,
     db: Session = Depends(get_db)
 ):
 
+    email = body.email.strip().lower()
+
     user = (
         db.query(User)
-        .filter(User.email == body.email)
+        .filter(
+            User.email == email
+        )
         .first()
     )
 
-    if not user or not verify_password(
+    if not user:
+
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials"
+        )
+
+    if not verify_password(
         body.password,
         user.password_hash
     ):
+
         raise HTTPException(
-            401,
-            "Invalid credentials"
+            status_code=401,
+            detail="Invalid credentials"
         )
 
     token = create_token(
-        {"sub": user.id}
+        {
+            "sub": user.id
+        }
     )
 
     return {
@@ -976,7 +1325,9 @@ def login(
     }
 
 
-@app.get("/auth/me")
+@app.get(
+    "/auth/me"
+)
 def me(
     user: User = Depends(get_user)
 ):
@@ -1012,14 +1363,17 @@ async def upload(
 ):
 
     ext = os.path.splitext(
-        file.filename
+        file.filename or ""
     )[1].lower()
 
     if ext not in ALLOWED_EXT:
 
         raise HTTPException(
-            400,
-            "Unsupported format. Use: mp3, wav, m4a, mp4"
+            status_code=400,
+            detail=(
+                "Unsupported format. "
+                "Use: mp3, wav, m4a, mp4"
+            )
         )
 
     content = await file.read()
@@ -1053,29 +1407,39 @@ async def upload(
         daemon=True
     ).start()
 
-    return _meeting_out(meeting)
+    return _meeting_out(
+        meeting
+    )
 
 
-@app.get("/meetings")
+@app.get(
+    "/meetings"
+)
 def list_meetings(
     db: Session = Depends(get_db),
     user: User = Depends(get_user)
 ):
 
+    meetings = (
+        db.query(Meeting)
+        .filter(
+            Meeting.user_id == user.id
+        )
+        .order_by(
+            Meeting.created_at.desc()
+        )
+        .all()
+    )
+
     return [
         _meeting_out(m)
-        for m in (
-            db.query(Meeting)
-            .filter(Meeting.user_id == user.id)
-            .order_by(
-                Meeting.created_at.desc()
-            )
-            .all()
-        )
+        for m in meetings
     ]
 
 
-@app.get("/meetings/{mid}")
+@app.get(
+    "/meetings/{mid}"
+)
 def get_meeting(
     mid: str,
     db: Session = Depends(get_db),
@@ -1092,9 +1456,10 @@ def get_meeting(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
     return _meeting_out(m)
@@ -1120,33 +1485,44 @@ def delete_meeting(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
-    for path in [
+    paths = [
         m.audio_url,
+
         (
-            m.audio_url.rsplit(".", 1)[0]
-            + ".mp3"
+            m.audio_url.rsplit(
+                ".",
+                1
+            )[0] + ".mp3"
             if m.audio_url
             else None
         )
-    ]:
+    ]
+
+    for path in paths:
 
         if path and os.path.exists(path):
 
             try:
                 os.remove(path)
-            except:
+
+            except Exception:
                 pass
 
     db.delete(m)
     db.commit()
 
+    return None
 
-def _meeting_out(m: Meeting):
+
+def _meeting_out(
+    m: Meeting
+):
 
     t = m.transcript
     s = m.summary
@@ -1156,11 +1532,17 @@ def _meeting_out(m: Meeting):
         "title": m.title,
         "status": m.status,
         "duration": m.duration,
-        "created_at": str(m.created_at),
+        "created_at": str(
+            m.created_at
+        ),
 
-        "has_transcript": t is not None,
+        "has_transcript": (
+            t is not None
+        ),
 
-        "has_summary": s is not None,
+        "has_summary": (
+            s is not None
+        ),
 
         "task_count": (
             len(m.tasks)
@@ -1168,24 +1550,32 @@ def _meeting_out(m: Meeting):
             else 0
         ),
 
-        "transcript": {
-            "full_text": t.full_text,
-            "language": t.language,
-            "speaker_segments":
-                t.speaker_segments or []
-        } if t else None,
+        "transcript": (
+            {
+                "full_text": t.full_text,
+                "language": t.language,
+                "speaker_segments":
+                    t.speaker_segments or []
+            }
+            if t
+            else None
+        ),
 
-        "summary": {
-            "summary": s.summary,
-            "key_points":
-                s.key_points or [],
-            "decisions":
-                s.decisions or [],
-            "risks":
-                s.risks or [],
-            "next_steps":
-                s.next_steps or []
-        } if s else None,
+        "summary": (
+            {
+                "summary": s.summary,
+                "key_points":
+                    s.key_points or [],
+                "decisions":
+                    s.decisions or [],
+                "risks":
+                    s.risks or [],
+                "next_steps":
+                    s.next_steps or []
+            }
+            if s
+            else None
+        )
     }
 
 
@@ -1213,15 +1603,17 @@ def transcribe(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
     if not m.audio_url:
+
         raise HTTPException(
-            400,
-            "No audio file"
+            status_code=400,
+            detail="No audio file"
         )
 
     threading.Thread(
@@ -1259,9 +1651,10 @@ def summarize(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
     t = (
@@ -1275,21 +1668,26 @@ def summarize(
     if not t or not t.full_text:
 
         raise HTTPException(
-            400,
-            "No transcript yet"
+            status_code=400,
+            detail="No transcript yet"
         )
 
     try:
 
         raw = _call_groq(
-            'Return ONLY a JSON object: '
-            '{"summary":"","key_points":[],"decisions":[],"risks":[],"next_steps":[]}',
+            (
+                "Return ONLY a JSON object: "
+                '{"summary":"","key_points":[],'
+                '"decisions":[],"risks":[],"next_steps":[]}'
+            ),
 
             f"Transcript:\n{t.full_text[:6000]}",
             0.3
         )
 
-        data = _extract_json_obj(raw)
+        data = _extract_json_obj(
+            raw
+        )
 
         existing = (
             db.query(Summary)
@@ -1331,21 +1729,26 @@ def summarize(
             db.add(
                 Summary(
                     meeting_id=mid,
-                    **{
-                        k: data.get(
-                            k,
-                            []
-                            if k != "summary"
-                            else ""
-                        )
-                        for k in [
-                            "summary",
-                            "key_points",
-                            "decisions",
-                            "risks",
-                            "next_steps"
-                        ]
-                    }
+                    summary=data.get(
+                        "summary",
+                        ""
+                    ),
+                    key_points=data.get(
+                        "key_points",
+                        []
+                    ),
+                    decisions=data.get(
+                        "decisions",
+                        []
+                    ),
+                    risks=data.get(
+                        "risks",
+                        []
+                    ),
+                    next_steps=data.get(
+                        "next_steps",
+                        []
+                    )
                 )
             )
 
@@ -1357,9 +1760,11 @@ def summarize(
 
     except Exception as e:
 
+        db.rollback()
+
         raise HTTPException(
-            500,
-            f"Summarization failed: {e}"
+            status_code=500,
+            detail=f"Summarization failed: {e}"
         )
 
 
@@ -1386,9 +1791,10 @@ def extract_tasks_route(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
     t = (
@@ -1402,18 +1808,32 @@ def extract_tasks_route(
     if not t or not t.full_text:
 
         raise HTTPException(
-            400,
-            "No transcript yet — transcribe first"
+            status_code=400,
+            detail=(
+                "No transcript yet — "
+                "transcribe first"
+            )
         )
 
     try:
 
         raw = _call_groq(
-            'Extract action items. Return ONLY a JSON array: '
-            '[{"task":"description","person":"name or Unknown","priority":"high|medium|low","deadline":"YYYY-MM-DD or null"}].',
+            (
+                "Extract action items. "
+                "Return ONLY a JSON array: "
+                '[{"task":"description",'
+                '"person":"name or Unknown",'
+                '"priority":"high|medium|low",'
+                '"deadline":"YYYY-MM-DD or null"}].'
+            ),
 
-            f"Today: {date.today().isoformat()}\n\n"
-            f"Transcript:\n{t.full_text[:4000]}",
+            (
+                f"Today: "
+                f"{date.today().isoformat()}\n\n"
+                f"Transcript:\n"
+                f"{t.full_text[:4000]}"
+            ),
+
             0.1
         )
 
@@ -1426,6 +1846,12 @@ def extract_tasks_route(
         ).delete()
 
         for item in items:
+
+            if not isinstance(
+                item,
+                dict
+            ):
+                continue
 
             db.add(
                 Task(
@@ -1445,7 +1871,7 @@ def extract_tasks_route(
                     status="pending",
                     deadline=item.get(
                         "deadline"
-                    ),
+                    )
                 )
             )
 
@@ -1471,13 +1897,17 @@ def extract_tasks_route(
 
     except Exception as e:
 
+        db.rollback()
+
         raise HTTPException(
-            500,
-            f"Task extraction failed: {e}"
+            status_code=500,
+            detail=f"Task extraction failed: {e}"
         )
 
 
-@app.get("/tasks")
+@app.get(
+    "/tasks"
+)
 def list_tasks(
     status: Optional[str] = None,
     db: Session = Depends(get_db),
@@ -1495,6 +1925,9 @@ def list_tasks(
         )
     ]
 
+    if not mids:
+        return []
+
     q = (
         db.query(Task)
         .filter(
@@ -1503,21 +1936,27 @@ def list_tasks(
     )
 
     if status:
+
         q = q.filter(
             Task.status == status
         )
 
+    tasks = (
+        q.order_by(
+            Task.created_at.desc()
+        )
+        .all()
+    )
+
     return [
         _task_out(t)
-        for t in (
-            q.order_by(
-                Task.created_at.desc()
-            ).all()
-        )
+        for t in tasks
     ]
 
 
-@app.patch("/tasks/{tid}")
+@app.patch(
+    "/tasks/{tid}"
+)
 def update_task(
     tid: str,
     body: TaskUpdate,
@@ -1525,30 +1964,49 @@ def update_task(
     user: User = Depends(get_user)
 ):
 
+    # Security fix:
+    # Make sure the task belongs to a meeting
+    # owned by the current user.
+
     task = (
         db.query(Task)
-        .filter(Task.id == tid)
+        .join(
+            Meeting,
+            Task.meeting_id == Meeting.id
+        )
+        .filter(
+            Task.id == tid,
+            Meeting.user_id == user.id
+        )
         .first()
     )
 
     if not task:
+
         raise HTTPException(
-            404,
-            "Task not found"
+            status_code=404,
+            detail="Task not found"
         )
 
-    if body.status:
+    if body.status is not None:
+
         task.status = body.status
 
-    if body.priority:
+    if body.priority is not None:
+
         task.priority = body.priority
 
     db.commit()
+    db.refresh(task)
 
-    return _task_out(task)
+    return _task_out(
+        task
+    )
 
 
-def _task_out(t: Task):
+def _task_out(
+    t: Task
+):
 
     return {
         "id": t.id,
@@ -1558,7 +2016,9 @@ def _task_out(t: Task):
         "priority": t.priority,
         "status": t.status,
         "deadline": t.deadline,
-        "created_at": str(t.created_at),
+        "created_at": str(
+            t.created_at
+        )
     }
 
 
@@ -1566,7 +2026,9 @@ def _task_out(t: Task):
 # Search
 # =============================================================================
 
-@app.post("/search/query")
+@app.post(
+    "/search/query"
+)
 def search(
     body: SearchReq,
     db: Session = Depends(get_db),
@@ -1576,8 +2038,8 @@ def search(
     if not body.question.strip():
 
         raise HTTPException(
-            400,
-            "Question cannot be empty"
+            status_code=400,
+            detail="Question cannot be empty"
         )
 
     meetings = (
@@ -1592,7 +2054,8 @@ def search(
 
         return {
             "answer":
-                "No meetings found. Upload a meeting first.",
+                "No meetings found. "
+                "Upload a meeting first.",
             "sources": []
         }
 
@@ -1624,8 +2087,10 @@ def search(
         }
 
     context = "\n\n---\n\n".join(
-        f"[{id_to_title.get(t.meeting_id, 'Unknown')}]:\n"
-        f"{(t.full_text or '')[:2000]}"
+        (
+            f"[{id_to_title.get(t.meeting_id, 'Unknown')}]:\n"
+            f"{(t.full_text or '')[:2000]}"
+        )
         for t in transcripts
         if t.full_text
     )
@@ -1642,13 +2107,20 @@ def search(
     )
 
     answer = _call_groq(
-        "You are a meeting search assistant. "
-        "Answer questions using ONLY the provided meeting transcript excerpts. "
-        "Always cite which meeting the answer comes from. "
-        "If not found, say so clearly.",
+        (
+            "You are a meeting search assistant. "
+            "Answer questions using ONLY the "
+            "provided meeting transcript excerpts. "
+            "Always cite which meeting the answer "
+            "comes from. "
+            "If not found, say so clearly."
+        ),
 
-        f"Meeting transcripts:\n{context}\n\n"
-        f"Question: {body.question}",
+        (
+            f"Meeting transcripts:\n"
+            f"{context}\n\n"
+            f"Question: {body.question}"
+        ),
 
         0.2
     )
@@ -1679,9 +2151,10 @@ def index_meeting(
     )
 
     if not m:
+
         raise HTTPException(
-            404,
-            "Meeting not found"
+            status_code=404,
+            detail="Meeting not found"
         )
 
     t = (
@@ -1706,7 +2179,9 @@ def index_meeting(
 # Analytics
 # =============================================================================
 
-@app.get("/analytics/overview")
+@app.get(
+    "/analytics/overview"
+)
 def analytics(
     db: Session = Depends(get_db),
     user: User = Depends(get_user)
@@ -1756,7 +2231,9 @@ def analytics(
 
     task_rate = (
         round(
-            done_tasks / total_tasks * 100
+            done_tasks
+            / total_tasks
+            * 100
         )
         if total_tasks
         else 0
@@ -1764,7 +2241,9 @@ def analytics(
 
     meet_rate = (
         round(
-            done_meetings / len(meetings) * 100
+            done_meetings
+            / len(meetings)
+            * 100
         )
         if meetings
         else 0
@@ -1801,6 +2280,11 @@ def analytics(
             daily.items()
         )
     ]
+
+    week_start = (
+        datetime.utcnow()
+        - timedelta(days=7)
+    )
 
     return {
 
@@ -1844,29 +2328,32 @@ def analytics(
                 for m in meetings
                 if (
                     m.created_at
-                    and m.created_at >=
-                    datetime.utcnow()
-                    - timedelta(days=7)
+                    and m.created_at >= week_start
                 )
             ),
 
         "meetings_per_day":
-            meetings_per_day,
+            meetings_per_day
     }
 
 
 # =============================================================================
-# Misc
+# Miscellaneous
 # =============================================================================
 
-@app.get("/notifications")
+@app.get(
+    "/notifications"
+)
 def notifications(
     user: User = Depends(get_user)
 ):
+
     return []
 
 
-@app.get("/")
+@app.get(
+    "/"
+)
 def root():
 
     return {
@@ -1875,7 +2362,9 @@ def root():
     }
 
 
-@app.get("/health")
+@app.get(
+    "/health"
+)
 def health():
 
     return {
