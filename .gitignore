@@ -39,3 +39,4 @@ backend/uploads/*
 # Database
 *.db
 *.sqlite
+backend/chroma_db/
